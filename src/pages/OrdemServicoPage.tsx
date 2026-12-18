@@ -1,16 +1,19 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Plus, Trash2, Printer, Save, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil } from 'lucide-react';
+import { Plus, Trash2, Printer, Save, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil, PenLine, MessageCircle, Copy, BadgeCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { supabase } from '@/integrations/supabase/client';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { netRevenue } from '@/lib/payments';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import logoBlack from '@/assets/logo-black.png';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { assinarPdf, carregarAssinante, mensagemPedidoAssinado, PROPORCAO_SELO, whatsappDoCliente, type Posicao } from '@/lib/assinaturaPedido';
 
 interface ServiceItem {
   id: number;
@@ -32,6 +35,51 @@ interface SavedOS {
   total: number;
   created_at: string;
 }
+
+/** Última assinatura eletrônica de cada pedido (tabela signed_documents, a mesma do admin do site). */
+interface PedidoAssinado {
+  service_order_id: string;
+  signed_path: string;
+  verification_code: string;
+  created_at: string;
+}
+
+interface ResultadoEnvio {
+  link: string;
+  codigo: string;
+  numero: string;
+  cliente: string;
+  telefone: string;
+  arquivo: string;
+  blobUrl: string;
+}
+
+/**
+ * signed_documents é tabela do site (mesmo banco) e não está nos tipos gerados
+ * do sistema: acesso sem tipos, só para ela.
+ */
+const bancoSemTipos = supabase as unknown as SupabaseClient;
+
+/**
+ * O que aparece no PDF no lugar de um campo. O html2canvas corta o texto dos
+ * campos baixos (28 px com 8 px de margem): no PDF, cada campo vira texto.
+ */
+function textoDoCampo(el: HTMLInputElement): string {
+  const v = el.value;
+  if (!v) return '';
+  if (el.type === 'date') { const [a, m, d] = v.split('-'); return d && m && a ? `${d}/${m}/${a}` : v; }
+  if (el.type === 'number' && el.step === '0.01') {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return v;
+    // Formato brasileiro escrito à mão (8.629,20): não depende do idioma do navegador.
+    const [inteiro, centavos] = Math.abs(n).toFixed(2).split('.');
+    return `${n < 0 ? '-' : ''}${inteiro.replace(/\B(?=(\d{3})+(?!\d))/g, '.')},${centavos}`;
+  }
+  return v;
+}
+
+/** O PDF assinado fica no bucket privado; o link enviado ao cliente vale 30 dias. */
+const VALIDADE_LINK_S = 60 * 60 * 24 * 30;
 
 const EMPRESA_STORAGE_KEY = 'os_empresa_data';
 
@@ -63,6 +111,11 @@ export default function OrdemServicoPage() {
   const [savedOrders, setSavedOrders] = useState<SavedOS[]>([]);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [currentOsId, setCurrentOsId] = useState<string | null>(null);
+  const [assinando, setAssinando] = useState(false);
+  const [resultadoEnvio, setResultadoEnvio] = useState<ResultadoEnvio | null>(null);
+  /** Pedido pronto para assinar: a imagem da página e onde o selo vai entrar. */
+  const [escolha, setEscolha] = useState<{ original: Uint8Array; imagem: string; posicao: Posicao } | null>(null);
+  const [assinados, setAssinados] = useState<Record<string, PedidoAssinado>>({});
 
   const [osNumber, setOsNumber] = useState('');
   const [empresa, setEmpresa] = useState(loadEmpresaFromStorage);
@@ -86,10 +139,23 @@ export default function OrdemServicoPage() {
   const total = Math.max(0, subtotal - desconto);
   const fmt = (v: number) => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
+  const fetchAssinados = useCallback(async () => {
+    const { data } = await bancoSemTipos
+      .from('signed_documents')
+      .select('service_order_id, signed_path, verification_code, created_at')
+      .not('service_order_id', 'is', null)
+      .order('created_at', { ascending: false });
+    const mapa: Record<string, PedidoAssinado> = {};
+    // Ordenado do mais novo para o mais velho: fica a assinatura mais recente.
+    (data as PedidoAssinado[] | null)?.forEach(d => { if (!mapa[d.service_order_id]) mapa[d.service_order_id] = d; });
+    setAssinados(mapa);
+  }, []);
+
   const fetchHistory = useCallback(async () => {
     const { data } = await supabase.from('service_orders').select('id, os_number, cliente_nome, total, created_at').order('created_at', { ascending: false });
     if (data) setSavedOrders(data as SavedOS[]);
-  }, []);
+    fetchAssinados();
+  }, [fetchAssinados]);
 
   // Auto-load OS from query param (e.g., from Clientes page)
   useEffect(() => {
@@ -331,68 +397,269 @@ export default function OrdemServicoPage() {
     return () => window.removeEventListener('beforeprint', handleBeforePrint);
   }, [expandTextareas]);
 
-  const generatePDF = async () => {
-    if (!printRef.current) return;
-    setLoadingPdf(true);
+  /**
+   * Fotografa o pedido do jeito que ele sai no PDF. Com `espacoAssinatura`, abre
+   * espaço acima da linha "Responsável pelo atendimento" para o selo da
+   * assinatura e devolve onde essa linha ficou, em frações da imagem.
+   */
+  const capturarPedido = async (espacoAssinatura = false) => {
+    const root = printRef.current!;
+    expandTextareas();
+    // Hide no-print elements
+    const noPrintEls = root.querySelectorAll('.no-print');
+    noPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
+
+    // Show print mirrors, hide expandable inputs for PDF
+    const expandableEls = root.querySelectorAll('[data-expandable]');
+    const mirrorEls = root.querySelectorAll('[data-print-mirror]');
+    const obsPrintTextEls = root.querySelectorAll('[data-observacoes-print-text]');
+    const obsPrintEls = root.querySelectorAll('[data-observacoes-print]');
+
+    expandableEls.forEach(el => (el as HTMLElement).style.display = 'none');
+    mirrorEls.forEach(el => {
+      const h = el as HTMLElement;
+      h.style.display = 'block';
+      h.style.minHeight = '18px';
+      h.style.padding = '1px 4px';
+      h.style.fontSize = '11px';
+      h.style.whiteSpace = 'pre-wrap';
+      h.style.wordBreak = 'break-word';
+      h.style.overflowWrap = 'break-word';
+      h.style.overflow = 'visible';
+      h.style.border = '1px solid #d1d5db';
+      h.style.borderRadius = '4px';
+      h.style.lineHeight = '1.4';
+    });
+    obsPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
+    obsPrintTextEls.forEach(el => {
+      const h = el as HTMLElement;
+      h.style.display = 'block';
+      h.style.whiteSpace = 'pre-wrap';
+      h.style.wordBreak = 'break-word';
+      h.style.padding = '1px 4px';
+      h.style.fontSize = '11px';
+      h.style.border = '1px solid #d1d5db';
+      h.style.borderRadius = '6px';
+    });
+
+    const assinaturas = root.querySelector('.print-signatures') as HTMLElement | null;
+    if (espacoAssinatura && assinaturas) assinaturas.style.marginTop = '130px';
+
+    let linha: { x: number; y: number; w: number } | null = null;
+    const linhaEl = root.querySelector('[data-assinatura-empresa]') as HTMLElement | null;
+    if (espacoAssinatura && linhaEl) {
+      const r = root.getBoundingClientRect();
+      const l = linhaEl.getBoundingClientRect();
+      linha = { x: (l.left - r.left) / r.width, y: (l.top - r.top) / r.height, w: l.width / r.width };
+    }
+
     try {
-      expandTextareas();
-      // Hide no-print elements
-      const noPrintEls = printRef.current.querySelectorAll('.no-print');
-      noPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
-
-      // Show print mirrors, hide expandable inputs for PDF
-      const expandableEls = printRef.current.querySelectorAll('[data-expandable]');
-      const mirrorEls = printRef.current.querySelectorAll('[data-print-mirror]');
-      const obsPrintTextEls = printRef.current.querySelectorAll('[data-observacoes-print-text]');
-      const obsPrintEls = printRef.current.querySelectorAll('[data-observacoes-print]');
-
-      expandableEls.forEach(el => (el as HTMLElement).style.display = 'none');
-      mirrorEls.forEach(el => {
-        const h = el as HTMLElement;
-        h.style.display = 'block';
-        h.style.minHeight = '18px';
-        h.style.padding = '1px 4px';
-        h.style.fontSize = '11px';
-        h.style.whiteSpace = 'pre-wrap';
-        h.style.wordBreak = 'break-word';
-        h.style.overflowWrap = 'break-word';
-        h.style.overflow = 'visible';
-        h.style.border = '1px solid #d1d5db';
-        h.style.borderRadius = '4px';
-        h.style.lineHeight = '1.4';
+      const canvas = await html2canvas(root, {
+        scale: 2, useCORS: true, backgroundColor: '#ffffff',
+        // O html2canvas fotografa uma cópia da página, e nessa cópia o que foi
+        // digitado nos campos se perde (o React guarda o valor na propriedade, não
+        // no atributo). Sem isto, número do pedido, empresa, data, hora, produtos e
+        // preços saíam em branco no PDF.
+        onclone: (doc) => {
+          const origem = Array.from(root.querySelectorAll('input, textarea, select')) as HTMLInputElement[];
+          const copia = Array.from(doc.getElementById('os-print')?.querySelectorAll('input, textarea, select') ?? []) as HTMLInputElement[];
+          copia.forEach((c, i) => {
+            const o = origem[i];
+            if (!o) return;
+            const cs = getComputedStyle(o);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            if (o.type === 'checkbox' || o.type === 'radio') { c.checked = o.checked; return; }
+            if (o.tagName === 'TEXTAREA') { c.value = o.value; c.textContent = o.value; return; }
+            const caixa = doc.createElement('div');
+            caixa.textContent = textoDoCampo(o) || '\u00A0';
+            Object.assign(caixa.style, {
+              boxSizing: 'border-box', width: `${o.offsetWidth}px`, height: `${o.offsetHeight}px`,
+              display: 'flex', alignItems: 'center',
+              justifyContent: cs.textAlign === 'center' ? 'center' : cs.textAlign === 'right' ? 'flex-end' : 'flex-start',
+              // Sem cortar embaixo: cortado, a vírgula de "8.629,20" parecia ponto.
+              padding: '0 6px 3px', lineHeight: '1.2', overflow: 'visible', whiteSpace: 'nowrap',
+              border: cs.border, borderRadius: cs.borderRadius, borderBottom: cs.borderBottom,
+              fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontFamily: cs.fontFamily, color: '#000',
+              background: 'transparent', flexShrink: '0',
+            });
+            c.replaceWith(caixa);
+          });
+        },
       });
-      obsPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
-      obsPrintTextEls.forEach(el => {
-        const h = el as HTMLElement;
-        h.style.display = 'block';
-        h.style.whiteSpace = 'pre-wrap';
-        h.style.wordBreak = 'break-word';
-        h.style.padding = '1px 4px';
-        h.style.fontSize = '11px';
-        h.style.border = '1px solid #d1d5db';
-        h.style.borderRadius = '6px';
-      });
-
-      const canvas = await html2canvas(printRef.current, { scale: 2, useCORS: true, backgroundColor: '#ffffff' });
-
+      return { canvas, linha };
+    } finally {
       // Restore all elements
       noPrintEls.forEach(el => (el as HTMLElement).style.display = '');
       expandableEls.forEach(el => (el as HTMLElement).style.display = '');
       mirrorEls.forEach(el => { (el as HTMLElement).style.cssText = ''; });
       obsPrintEls.forEach(el => (el as HTMLElement).style.display = '');
       obsPrintTextEls.forEach(el => { (el as HTMLElement).style.cssText = ''; });
+      if (assinaturas) assinaturas.style.marginTop = '';
+    }
+  };
 
-      const imgData = canvas.toDataURL('image/png');
-      const pdf = new jsPDF('p', 'mm', 'a4');
-      const pdfWidth = pdf.internal.pageSize.getWidth();
-      const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-      pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
-      pdf.save(`Pedido_${osNumber || 'sem-numero'}_${cliente.nome || 'cliente'}.pdf`);
+  /**
+   * `leve`: imagem em JPEG. O PDF assinado vai para o banco e para o celular do
+   * cliente; em PNG ele passava de 10 MB, em JPEG fica perto de 1 MB.
+   */
+  const montarPdf = (canvas: HTMLCanvasElement, leve = false) => {
+    const imgData = leve ? canvas.toDataURL('image/jpeg', 0.85) : canvas.toDataURL('image/png');
+    const pdf = new jsPDF('p', 'mm', 'a4');
+    const pdfWidth = pdf.internal.pageSize.getWidth();
+    const pageHeight = pdf.internal.pageSize.getHeight();
+    const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
+    pdf.addImage(imgData, leve ? 'JPEG' : 'PNG', 0, 0, pdfWidth, pdfHeight);
+    return { pdf, pdfHeight, pageHeight };
+  };
+
+  const nomeArquivo = (prefixo = 'Pedido') => `${prefixo}_${osNumber || 'sem-numero'}_${cliente.nome || 'cliente'}.pdf`;
+
+  const generatePDF = async () => {
+    if (!printRef.current) return;
+    setLoadingPdf(true);
+    try {
+      const { canvas } = await capturarPedido();
+      const { pdf } = montarPdf(canvas);
+      pdf.save(nomeArquivo());
       toast.success('PDF gerado com sucesso');
     } catch {
       toast.error('Erro ao gerar PDF');
     }
     setLoadingPdf(false);
+  };
+
+  /** Largura do selo em relação à página (o mesmo tamanho do admin). */
+  const LARGURA_SELO = 0.36;
+
+  /**
+   * Botão "Assinar": fotografa o pedido e abre a página para escolher onde vai
+   * a assinatura. Já sugere a posição em cima de "Responsável pelo atendimento".
+   */
+  const abrirAssinatura = async () => {
+    if (!printRef.current) return;
+    if (!user) { toast.error('Faça login primeiro'); return; }
+    if (!cliente.nome) { toast.error('Preencha o nome do cliente'); return; }
+    setAssinando(true);
+    try {
+      const { canvas, linha } = await capturarPedido(true);
+      const { pdf, pdfHeight, pageHeight } = montarPdf(canvas, true);
+      const original = new Uint8Array(pdf.output('arraybuffer'));
+
+      // Imagem só da área que cabe na folha A4 (o que vai no PDF).
+      const alturaPaginaPx = Math.min(canvas.height, Math.round((canvas.width * pageHeight) / pdf.internal.pageSize.getWidth()));
+      const pagina = document.createElement('canvas');
+      pagina.width = canvas.width; pagina.height = alturaPaginaPx;
+      const g = pagina.getContext('2d')!;
+      g.fillStyle = '#ffffff'; g.fillRect(0, 0, pagina.width, pagina.height);
+      g.drawImage(canvas, 0, 0);
+
+      const alturaSelo = alturaSeloNaPagina();
+      const linhaNaPagina = linha ? (linha.y * pdfHeight) / pageHeight : 0.85;
+      setEscolha({
+        original,
+        imagem: pagina.toDataURL('image/jpeg', 0.8),
+        posicao: {
+          xRatio: linha ? linha.x + Math.max(0, (linha.w - LARGURA_SELO) / 2) : 0.08,
+          yRatio: Math.max(0, linhaNaPagina - alturaSelo - 0.006),
+          widthRatio: LARGURA_SELO,
+        },
+      });
+    } catch (e) {
+      console.error('[OS] Erro ao preparar a assinatura:', e);
+      toast.error('Erro ao preparar o pedido para assinar');
+    }
+    setAssinando(false);
+  };
+
+  /** Altura do selo em fração da altura da folha A4. */
+  const alturaSeloNaPagina = () => (LARGURA_SELO * PROPORCAO_SELO * 210) / 297;
+
+  /** Clique na página: o selo fica centralizado onde a pessoa clicou. */
+  const posicionarSelo = (e: React.MouseEvent<HTMLDivElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width;
+    const y = (e.clientY - r.top) / r.height;
+    const h = alturaSeloNaPagina();
+    setEscolha(atual => atual && {
+      ...atual,
+      posicao: {
+        xRatio: Math.min(Math.max(x - LARGURA_SELO / 2, 0), 1 - LARGURA_SELO),
+        yRatio: Math.min(Math.max(y - h / 2, 0), 1 - h),
+        widthRatio: LARGURA_SELO,
+      },
+    });
+  };
+
+  /**
+   * Aplica a assinatura padrão do admin onde foi escolhido, guarda no banco junto
+   * com o pedido (o mesmo lugar do admin), baixa o PDF e deixa pronto para o WhatsApp.
+   */
+  const confirmarAssinatura = async () => {
+    if (!escolha || !user) return;
+    setAssinando(true);
+    try {
+      const { original, posicao } = escolha;
+      const assinante = carregarAssinante();
+      const assinado = await assinarPdf(original, assinante, posicao);
+
+      const id = crypto.randomUUID();
+      const path = `${id}.pdf`;
+      const blob = new Blob([assinado.bytes as BlobPart], { type: 'application/pdf' });
+      const { error: upErr } = await supabase.storage.from('signed-documents').upload(path, blob, { contentType: 'application/pdf' });
+      if (upErr) throw upErr;
+
+      const { error: insErr } = await bancoSemTipos.from('signed_documents').insert({
+        id,
+        name: `Pedido ${osNumber || 'sem número'} — ${cliente.nome}`,
+        signed_path: path,
+        verification_code: assinado.verificationCode,
+        file_hash: assinado.signedHash,
+        signer_name: assinante.name,
+        signer_document: assinante.document,
+        company_line: assinante.company,
+        signatures: [{ id: 'pedido', page: assinado.pageCount, ...posicao }],
+        page_count: assinado.pageCount,
+        file_size: assinado.bytes.byteLength,
+        created_by: user.id,
+        service_order_id: currentOsId,
+      });
+      if (insErr) throw insErr;
+
+      const { data: link } = await supabase.storage.from('signed-documents').createSignedUrl(path, VALIDADE_LINK_S);
+
+      const arquivo = nomeArquivo('Pedido_assinado');
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl; a.download = arquivo; a.click();
+
+      setEscolha(null);
+      setResultadoEnvio({
+        link: link?.signedUrl ?? '',
+        codigo: assinado.verificationCode,
+        numero: osNumber,
+        cliente: cliente.nome,
+        telefone: cliente.telefone,
+        arquivo,
+        blobUrl,
+      });
+      fetchAssinados();
+      toast.success(`Pedido assinado — código ${assinado.verificationCode}`);
+    } catch (e) {
+      console.error('[OS] Erro ao assinar pedido:', e);
+      toast.error('Erro ao assinar o pedido');
+    }
+    setAssinando(false);
+  };
+
+  const baixarAssinado = async (d: PedidoAssinado) => {
+    const { data, error } = await supabase.storage.from('signed-documents').createSignedUrl(d.signed_path, 60);
+    if (error || !data) { toast.error('Não foi possível abrir o pedido assinado'); return; }
+    window.open(data.signedUrl, '_blank', 'noopener');
+  };
+
+  const fecharResultado = () => {
+    if (resultadoEnvio) URL.revokeObjectURL(resultadoEnvio.blobUrl);
+    setResultadoEnvio(null);
   };
 
   const handlePrint = () => {
@@ -428,6 +695,11 @@ export default function OrdemServicoPage() {
                   <div className="flex items-center gap-3">
                     <span className="font-mono text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">OS #{os.os_number || '—'}</span>
                     <span className="font-semibold text-sm">{os.cliente_nome || 'Sem cliente'}</span>
+                    {assinados[os.id] && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full" title={`Código ${assinados[os.id].verification_code}`}>
+                        <BadgeCheck size={12} /> Assinado em {new Date(assinados[os.id].created_at).toLocaleDateString('pt-BR')}
+                      </span>
+                    )}
                   </div>
                   <div className="flex gap-4 mt-1 text-xs text-muted-foreground">
                     <span>{new Date(os.created_at).toLocaleDateString('pt-BR')}</span>
@@ -435,6 +707,9 @@ export default function OrdemServicoPage() {
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
+                  {assinados[os.id] && (
+                    <button onClick={() => baixarAssinado(assinados[os.id])} className="text-muted-foreground hover:text-emerald-700 p-2" title="Abrir pedido assinado"><FileDown size={14} /></button>
+                  )}
                   <button onClick={() => loadOS(os.id)} className="text-muted-foreground hover:text-primary p-2" title="Editar OS"><Pencil size={14} /></button>
                   <button onClick={() => deleteOS(os.id)} className="text-muted-foreground hover:text-destructive p-2" title="Excluir OS"><Trash2 size={14} /></button>
                 </div>
@@ -775,11 +1050,93 @@ export default function OrdemServicoPage() {
 
           {/* Signatures */}
           <div className="grid grid-cols-2 gap-12 mt-16 mb-2 print-signatures">
-            <div className="text-center"><div className="border-t border-black pt-2 mx-4"><span className="text-xs font-medium">Responsável pelo atendimento</span></div></div>
+            <div className="text-center"><div data-assinatura-empresa className="border-t border-black pt-2 mx-4"><span className="text-xs font-medium">Responsável pelo atendimento</span></div></div>
             <div className="text-center"><div className="border-t border-black pt-2 mx-4"><span className="text-xs font-medium">Cliente</span></div></div>
+          </div>
+          <div className="no-print flex justify-center mt-6">
+            <Button onClick={abrirAssinatura} disabled={assinando} className="gap-2">
+              <PenLine size={16} /> {assinando ? 'Preparando...' : 'Assinar'}
+            </Button>
           </div>
         </div>
       </div>
+
+      <Dialog open={!!escolha} onOpenChange={o => { if (!o && !assinando) setEscolha(null); }}>
+        <DialogContent className="max-w-3xl max-h-[96vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Onde vai a assinatura?</DialogTitle>
+            <DialogDescription>
+              Clique no pedido para mudar a posição. A assinatura é a padrão do admin: {carregarAssinante().name}.
+            </DialogDescription>
+          </DialogHeader>
+          {escolha && (
+            <div
+              data-pagina-assinatura
+              onClick={posicionarSelo}
+              className="relative mx-auto border border-gray-300 shadow-sm cursor-crosshair select-none bg-white"
+              // A folha inteira cabe na tela, com os botões à vista, sem rolar.
+              style={{ aspectRatio: '210 / 297', width: 'min(100%, calc((92vh - 190px) * 210 / 297))' }}
+            >
+              <img src={escolha.imagem} alt="Pedido" className="absolute inset-0 w-full h-auto pointer-events-none" draggable={false} />
+              <div
+                data-selo-preview
+                className="absolute pointer-events-none border border-[#c5a572] bg-[#fafaf5]/95 pl-2 pr-1 py-1 overflow-hidden"
+                style={{
+                  left: `${escolha.posicao.xRatio * 100}%`,
+                  top: `${escolha.posicao.yRatio * 100}%`,
+                  width: `${escolha.posicao.widthRatio * 100}%`,
+                  height: `${alturaSeloNaPagina() * 100}%`,
+                  borderLeftWidth: 3,
+                }}
+              >
+                <div className="text-[#c5a572] font-bold" style={{ fontSize: '0.55rem' }}>ASSINADO DIGITALMENTE</div>
+                <div className="text-black font-bold leading-tight" style={{ fontSize: '0.7rem' }}>{carregarAssinante().name}</div>
+                <div className="text-black leading-tight" style={{ fontSize: '0.55rem' }}>CNPJ/CPF: {carregarAssinante().document}</div>
+              </div>
+            </div>
+          )}
+          <DialogFooter className="gap-2 sm:gap-2">
+            <Button variant="outline" onClick={() => setEscolha(null)} disabled={assinando}>Cancelar</Button>
+            <Button onClick={confirmarAssinatura} disabled={assinando} className="gap-2">
+              <PenLine size={16} /> {assinando ? 'Assinando...' : 'Assinar pedido'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!resultadoEnvio} onOpenChange={o => { if (!o) fecharResultado(); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2"><BadgeCheck className="text-emerald-600" size={20} /> Pedido assinado</DialogTitle>
+            <DialogDescription>
+              O PDF com a assinatura eletrônica da empresa foi baixado e ficou salvo junto com o pedido.
+              Código de verificação: <strong className="font-mono text-foreground">{resultadoEnvio?.codigo}</strong>
+            </DialogDescription>
+          </DialogHeader>
+          {resultadoEnvio && (() => {
+            const msg = mensagemPedidoAssinado({ cliente: resultadoEnvio.cliente, numero: resultadoEnvio.numero, link: resultadoEnvio.link, codigo: resultadoEnvio.codigo });
+            const numero = whatsappDoCliente(resultadoEnvio.telefone);
+            const wa = `https://wa.me/${numero}?text=${encodeURIComponent(msg)}`;
+            return (
+              <>
+                <pre className="whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs text-foreground max-h-48 overflow-auto">{msg}</pre>
+                {!numero && <p className="text-xs text-amber-700">O pedido está sem telefone do cliente: copie a mensagem e envie pelo WhatsApp.</p>}
+                <p className="text-xs text-muted-foreground">O link do PDF vale por 30 dias. Depois disso, o pedido assinado continua no histórico.</p>
+                <DialogFooter className="gap-2 sm:gap-2">
+                  <Button variant="outline" size="sm" className="gap-1" onClick={async () => { await navigator.clipboard.writeText(msg); toast.success('Mensagem copiada'); }}>
+                    <Copy size={14} /> Copiar mensagem
+                  </Button>
+                  {numero && (
+                    <Button asChild size="sm" className="gap-1 bg-[#25D366] hover:bg-[#1ebe57] text-white">
+                      <a href={wa} target="_blank" rel="noopener noreferrer"><MessageCircle size={14} /> Enviar no WhatsApp</a>
+                    </Button>
+                  )}
+                </DialogFooter>
+              </>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
