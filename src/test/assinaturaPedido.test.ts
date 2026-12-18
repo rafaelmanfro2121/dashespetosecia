@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 import {
-  ASSINANTE_PADRAO, assinarPdf, codigoVerificacao, mensagemPedidoAssinado, sha256Hex, whatsappDoCliente,
+  ASSINANTE_PADRAO, assinarPdf, caberNaLargura, codigoVerificacao, dataDoSelo, linhasDoSelo, sha256Hex,
 } from '@/lib/assinaturaPedido';
 
 const pdfDeTeste = async () => {
@@ -35,18 +35,39 @@ describe('assinatura eletrônica do pedido', () => {
     await expect(assinarPdf(original, ASSINANTE_PADRAO, { xRatio: 0.9, yRatio: 1.4, widthRatio: 0.36 })).resolves.toBeTruthy();
   });
 
-  it('telefone do cliente vira número de WhatsApp com 55', () => {
-    expect(whatsappDoCliente('(54) 99999-0000')).toBe('5554999990000');
-    expect(whatsappDoCliente('55 54 99999-0000')).toBe('5554999990000');
-    expect(whatsappDoCliente('')).toBe('');
-    expect(whatsappDoCliente('123')).toBe('');
+  it('endereço do selo sai inteiro (antes cortava em 42 letras: "…Caxias do Sul/")', async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const largura = 595.28 * 0.36 - 12; // largura útil do selo no pedido
+    const r = caberNaLargura(ASSINANTE_PADRAO.company, font, 6.5, largura);
+    expect(r.texto).toBe('AV SIRIUS, 840 - Cruzeiro - Caxias do Sul/RS');
+    expect(font.widthOfTextAtSize(r.texto, r.tamanho)).toBeLessThanOrEqual(largura);
   });
 
-  it('mensagem para o cliente tem nome, número do pedido, link e código', () => {
-    const m = mensagemPedidoAssinado({ cliente: 'Gabriel Barberio', numero: '00123', link: 'https://exemplo/pdf', codigo: 'ABCD-1234-EF56' });
-    expect(m).toContain('Olá, Gabriel!');
-    expect(m).toContain('pedido nº 00123');
-    expect(m).toContain('https://exemplo/pdf');
-    expect(m).toContain('ABCD-1234-EF56');
+  it('texto que não cabe nem com letra mínima ganha reticências e fica dentro do selo', async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const r = caberNaLargura('Um nome de empresa muito, muito, muito comprido mesmo para o selo', font, 9, 80);
+    expect(r.texto.endsWith('…')).toBe(true);
+    expect(r.tamanho).toBe(5);
+    expect(font.widthOfTextAtSize(r.texto, r.tamanho)).toBeLessThanOrEqual(80);
+  });
+
+  it('a prévia e o PDF usam as mesmas linhas do selo, na ordem do papel', () => {
+    const linhas = linhasDoSelo(ASSINANTE_PADRAO, '18/12/2026, 15:20', '48A2-FAED-C8F1').map(l => l.texto);
+    expect(linhas).toEqual([
+      'ASSINADO DIGITALMENTE',
+      'MNF Churrasqueiras Rotativas',
+      'CNPJ/CPF: 57.550.142/0001-40',
+      'AV SIRIUS, 840 - Cruzeiro - Caxias do Sul/RS',
+      'Data: 18/12/2026, 15:20',
+      'Verificação: 48A2-FAED-C8F1',
+    ]);
+    const semEndereco = linhasDoSelo({ ...ASSINANTE_PADRAO, company: '' }, 'x', 'y');
+    expect(semEndereco).toHaveLength(5);
+  });
+
+  it('data do selo sai no horário de Brasília', () => {
+    expect(dataDoSelo(new Date('2026-12-18T18:20:00Z'))).toBe('18/12/2026, 15:20');
   });
 });

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Plus, Trash2, Printer, Save, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil, PenLine, MessageCircle, Copy, BadgeCheck } from 'lucide-react';
+import { Plus, Trash2, Printer, Save, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil, PenLine, BadgeCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -13,7 +13,10 @@ import logoBlack from '@/assets/logo-black.png';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { assinarPdf, carregarAssinante, mensagemPedidoAssinado, PROPORCAO_SELO, whatsappDoCliente, type Posicao } from '@/lib/assinaturaPedido';
+import { assinarPdf, carregarAssinante, CORES_SELO, dataDoSelo, linhasDoSelo, PROPORCAO_SELO, type Posicao } from '@/lib/assinaturaPedido';
+
+/** Medida do PDF (pontos) na prévia da folha: a folha A4 tem 595,28 pt de largura. */
+const pt = (v: number) => `${((v / 595.28) * 100).toFixed(3)}cqw`;
 
 interface ServiceItem {
   id: number;
@@ -44,15 +47,6 @@ interface PedidoAssinado {
   created_at: string;
 }
 
-interface ResultadoEnvio {
-  link: string;
-  codigo: string;
-  numero: string;
-  cliente: string;
-  telefone: string;
-  arquivo: string;
-  blobUrl: string;
-}
 
 /**
  * signed_documents é tabela do site (mesmo banco) e não está nos tipos gerados
@@ -78,8 +72,86 @@ function textoDoCampo(el: HTMLInputElement): string {
   return v;
 }
 
-/** O PDF assinado fica no bucket privado; o link enviado ao cliente vale 30 dias. */
-const VALIDADE_LINK_S = 60 * 60 * 24 * 30;
+/** Letra e linha dos campos no PDF (as mesmas em todos os campos). */
+const FONTE_PDF = 12;
+const LINHA_PDF = 16;
+/** Até onde a letra pode diminuir para caber; mais que isso, quebra a linha. */
+const FONTE_MIN_PDF = 10.5;
+/**
+ * O html2canvas mede onde fica a linha de base das letras com uma imagem 1x1
+ * dele, na própria página. O Tailwind põe toda imagem em `display: block`, e
+ * aí a medida sai errada e todo texto do PDF desce uns 6 px (fica fora do meio
+ * das caixas). Durante a foto, esta regra devolve só essa imagem ao normal.
+ */
+const IMAGEM_DE_MEDIDA_H2C = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+const CSS_MEDIDA_H2C = `img[src="${IMAGEM_DE_MEDIDA_H2C}"]{display:inline !important;vertical-align:baseline !important}`;
+
+/** Largura do texto com esta fonte, para saber se cabe no campo. */
+function larguraDoTexto(texto: string, fonte: string): number {
+  const ctx = document.createElement('canvas').getContext('2d');
+  if (!ctx) return 0;
+  ctx.font = fonte;
+  return ctx.measureText(texto).width;
+}
+
+/**
+ * A caixa de texto que entra no PDF no lugar de um campo. Copia o tamanho e as
+ * bordas do campo (o número do pedido só tem a linha de baixo; a empresa
+ * travada não tem borda) e põe o texto no meio da altura.
+ */
+function caixaDoCampo(doc: Document, o: HTMLInputElement): HTMLElement | null {
+  const cs = getComputedStyle(o);
+  if (cs.display === 'none' || cs.visibility === 'hidden') return null;
+  if (o.type === 'checkbox' || o.type === 'radio' || o.type === 'hidden') return null;
+  const multilinha = o.tagName === 'TEXTAREA';
+  const texto = (multilinha ? o.value : textoDoCampo(o)) || '\u00A0';
+  const caixa = doc.createElement('div');
+  caixa.textContent = texto;
+  const bt = parseFloat(cs.borderTopWidth) || 0;
+  const bb = parseFloat(cs.borderBottomWidth) || 0;
+  const bl = parseFloat(cs.borderLeftWidth) || 0;
+  const br = parseFloat(cs.borderRightWidth) || 0;
+  const negrito = Number(cs.fontWeight) >= 600;
+  // O número do pedido (negrito) mantém o tamanho dele; o resto, todos iguais.
+  let fonte = negrito ? Math.max(parseFloat(cs.fontSize) || FONTE_PDF, FONTE_PDF) : FONTE_PDF;
+  const util = o.offsetWidth - bl - br - 16;
+  let quebra = multilinha;
+  if (!multilinha) {
+    const medir = (t: number) => larguraDoTexto(texto, `${cs.fontWeight} ${t}px ${cs.fontFamily}`);
+    while (fonte > FONTE_MIN_PDF && medir(fonte) > util) fonte -= 0.5;
+    // Nem assim cabe: volta à letra normal e quebra a linha (a caixa cresce,
+    // nada é cortado).
+    quebra = medir(fonte) > util;
+    if (quebra) fonte = negrito ? fonte : FONTE_PDF;
+  }
+  const vertical = Math.max(0, (o.offsetHeight - bt - bb - LINHA_PDF) / 2);
+  Object.assign(caixa.style, {
+    boxSizing: 'border-box',
+    width: `${o.offsetWidth}px`,
+    [quebra ? 'minHeight' : 'height']: `${o.offsetHeight}px`,
+    display: 'block',
+    padding: quebra
+      ? '6px 8px'
+      : `${vertical}px 8px`,
+    borderTop: `${cs.borderTopWidth} ${cs.borderTopStyle} ${cs.borderTopColor}`,
+    borderRight: `${cs.borderRightWidth} ${cs.borderRightStyle} ${cs.borderRightColor}`,
+    borderBottom: `${cs.borderBottomWidth} ${cs.borderBottomStyle} ${cs.borderBottomColor}`,
+    borderLeft: `${cs.borderLeftWidth} ${cs.borderLeftStyle} ${cs.borderLeftColor}`,
+    borderRadius: cs.borderRadius,
+    background: 'transparent',
+    color: '#000',
+    fontFamily: cs.fontFamily,
+    fontWeight: cs.fontWeight,
+    fontSize: `${fonte}px`,
+    lineHeight: `${LINHA_PDF}px`,
+    textAlign: cs.textAlign === 'center' || cs.textAlign === 'right' ? cs.textAlign : 'left',
+    whiteSpace: quebra ? 'pre-wrap' : 'nowrap',
+    wordBreak: quebra ? 'break-word' : 'normal',
+    overflow: 'hidden',
+    flexShrink: '0',
+  });
+  return caixa;
+}
 
 const EMPRESA_STORAGE_KEY = 'os_empresa_data';
 
@@ -112,7 +184,6 @@ export default function OrdemServicoPage() {
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [currentOsId, setCurrentOsId] = useState<string | null>(null);
   const [assinando, setAssinando] = useState(false);
-  const [resultadoEnvio, setResultadoEnvio] = useState<ResultadoEnvio | null>(null);
   /** Pedido pronto para assinar: a imagem da página e onde o selo vai entrar. */
   const [escolha, setEscolha] = useState<{ original: Uint8Array; imagem: string; posicao: Posicao } | null>(null);
   const [assinados, setAssinados] = useState<Record<string, PedidoAssinado>>({});
@@ -405,42 +476,9 @@ export default function OrdemServicoPage() {
   const capturarPedido = async (espacoAssinatura = false) => {
     const root = printRef.current!;
     expandTextareas();
-    // Hide no-print elements
+    // Botões e o que não vai no papel
     const noPrintEls = root.querySelectorAll('.no-print');
     noPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
-
-    // Show print mirrors, hide expandable inputs for PDF
-    const expandableEls = root.querySelectorAll('[data-expandable]');
-    const mirrorEls = root.querySelectorAll('[data-print-mirror]');
-    const obsPrintTextEls = root.querySelectorAll('[data-observacoes-print-text]');
-    const obsPrintEls = root.querySelectorAll('[data-observacoes-print]');
-
-    expandableEls.forEach(el => (el as HTMLElement).style.display = 'none');
-    mirrorEls.forEach(el => {
-      const h = el as HTMLElement;
-      h.style.display = 'block';
-      h.style.minHeight = '18px';
-      h.style.padding = '1px 4px';
-      h.style.fontSize = '11px';
-      h.style.whiteSpace = 'pre-wrap';
-      h.style.wordBreak = 'break-word';
-      h.style.overflowWrap = 'break-word';
-      h.style.overflow = 'visible';
-      h.style.border = '1px solid #d1d5db';
-      h.style.borderRadius = '4px';
-      h.style.lineHeight = '1.4';
-    });
-    obsPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
-    obsPrintTextEls.forEach(el => {
-      const h = el as HTMLElement;
-      h.style.display = 'block';
-      h.style.whiteSpace = 'pre-wrap';
-      h.style.wordBreak = 'break-word';
-      h.style.padding = '1px 4px';
-      h.style.fontSize = '11px';
-      h.style.border = '1px solid #d1d5db';
-      h.style.borderRadius = '6px';
-    });
 
     const assinaturas = root.querySelector('.print-signatures') as HTMLElement | null;
     if (espacoAssinatura && assinaturas) assinaturas.style.marginTop = '130px';
@@ -453,47 +491,30 @@ export default function OrdemServicoPage() {
       linha = { x: (l.left - r.left) / r.width, y: (l.top - r.top) / r.height, w: l.width / r.width };
     }
 
+    const medida = document.createElement('style');
+    medida.textContent = CSS_MEDIDA_H2C;
+    document.head.appendChild(medida);
     try {
       const canvas = await html2canvas(root, {
         scale: 2, useCORS: true, backgroundColor: '#ffffff',
-        // O html2canvas fotografa uma cópia da página, e nessa cópia o que foi
-        // digitado nos campos se perde (o React guarda o valor na propriedade, não
-        // no atributo). Sem isto, número do pedido, empresa, data, hora, produtos e
-        // preços saíam em branco no PDF.
+        // O html2canvas perde o que foi digitado nos campos e corta o texto dos
+        // campos baixos. Na cópia fotografada, cada campo vira uma caixa de texto,
+        // todas iguais: mesma letra, texto no meio da caixa, sem passar do limite.
         onclone: (doc) => {
           const origem = Array.from(root.querySelectorAll('input, textarea, select')) as HTMLInputElement[];
           const copia = Array.from(doc.getElementById('os-print')?.querySelectorAll('input, textarea, select') ?? []) as HTMLInputElement[];
           copia.forEach((c, i) => {
             const o = origem[i];
             if (!o) return;
-            const cs = getComputedStyle(o);
-            if (cs.display === 'none' || cs.visibility === 'hidden') return;
-            if (o.type === 'checkbox' || o.type === 'radio') { c.checked = o.checked; return; }
-            if (o.tagName === 'TEXTAREA') { c.value = o.value; c.textContent = o.value; return; }
-            const caixa = doc.createElement('div');
-            caixa.textContent = textoDoCampo(o) || '\u00A0';
-            Object.assign(caixa.style, {
-              boxSizing: 'border-box', width: `${o.offsetWidth}px`, height: `${o.offsetHeight}px`,
-              display: 'flex', alignItems: 'center',
-              justifyContent: cs.textAlign === 'center' ? 'center' : cs.textAlign === 'right' ? 'flex-end' : 'flex-start',
-              // Sem cortar embaixo: cortado, a vírgula de "8.629,20" parecia ponto.
-              padding: '0 6px 3px', lineHeight: '1.2', overflow: 'visible', whiteSpace: 'nowrap',
-              border: cs.border, borderRadius: cs.borderRadius, borderBottom: cs.borderBottom,
-              fontSize: cs.fontSize, fontWeight: cs.fontWeight, fontFamily: cs.fontFamily, color: '#000',
-              background: 'transparent', flexShrink: '0',
-            });
-            c.replaceWith(caixa);
+            const caixa = caixaDoCampo(doc, o);
+            if (caixa) c.replaceWith(caixa);
           });
         },
       });
       return { canvas, linha };
     } finally {
-      // Restore all elements
+      medida.remove();
       noPrintEls.forEach(el => (el as HTMLElement).style.display = '');
-      expandableEls.forEach(el => (el as HTMLElement).style.display = '');
-      mirrorEls.forEach(el => { (el as HTMLElement).style.cssText = ''; });
-      obsPrintEls.forEach(el => (el as HTMLElement).style.display = '');
-      obsPrintTextEls.forEach(el => { (el as HTMLElement).style.cssText = ''; });
       if (assinaturas) assinaturas.style.marginTop = '';
     }
   };
@@ -625,25 +646,14 @@ export default function OrdemServicoPage() {
       });
       if (insErr) throw insErr;
 
-      const { data: link } = await supabase.storage.from('signed-documents').createSignedUrl(path, VALIDADE_LINK_S);
-
-      const arquivo = nomeArquivo('Pedido_assinado');
       const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = blobUrl; a.download = arquivo; a.click();
+      a.href = blobUrl; a.download = nomeArquivo('Pedido_assinado'); a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
 
       setEscolha(null);
-      setResultadoEnvio({
-        link: link?.signedUrl ?? '',
-        codigo: assinado.verificationCode,
-        numero: osNumber,
-        cliente: cliente.nome,
-        telefone: cliente.telefone,
-        arquivo,
-        blobUrl,
-      });
       fetchAssinados();
-      toast.success(`Pedido assinado — código ${assinado.verificationCode}`);
+      toast.success('Pedido assinado e salvo');
     } catch (e) {
       console.error('[OS] Erro ao assinar pedido:', e);
       toast.error('Erro ao assinar o pedido');
@@ -655,11 +665,6 @@ export default function OrdemServicoPage() {
     const { data, error } = await supabase.storage.from('signed-documents').createSignedUrl(d.signed_path, 60);
     if (error || !data) { toast.error('Não foi possível abrir o pedido assinado'); return; }
     window.open(data.signedUrl, '_blank', 'noopener');
-  };
-
-  const fecharResultado = () => {
-    if (resultadoEnvio) URL.revokeObjectURL(resultadoEnvio.blobUrl);
-    setResultadoEnvio(null);
   };
 
   const handlePrint = () => {
@@ -1075,23 +1080,34 @@ export default function OrdemServicoPage() {
               onClick={posicionarSelo}
               className="relative mx-auto border border-gray-300 shadow-sm cursor-crosshair select-none bg-white"
               // A folha inteira cabe na tela, com os botões à vista, sem rolar.
-              style={{ aspectRatio: '210 / 297', width: 'min(100%, calc((92vh - 190px) * 210 / 297))' }}
+              style={{ aspectRatio: '210 / 297', width: 'min(100%, calc((92vh - 190px) * 210 / 297))', containerType: 'inline-size' }}
             >
               <img src={escolha.imagem} alt="Pedido" className="absolute inset-0 w-full h-auto pointer-events-none" draggable={false} />
               <div
                 data-selo-preview
-                className="absolute pointer-events-none border border-[#c5a572] bg-[#fafaf5]/95 pl-2 pr-1 py-1 overflow-hidden"
+                className="absolute pointer-events-none border border-[#c5a572] bg-[#fafaf5] overflow-hidden flex flex-col justify-center"
                 style={{
                   left: `${escolha.posicao.xRatio * 100}%`,
                   top: `${escolha.posicao.yRatio * 100}%`,
                   width: `${escolha.posicao.widthRatio * 100}%`,
                   height: `${alturaSeloNaPagina() * 100}%`,
-                  borderLeftWidth: 3,
+                  borderLeftWidth: pt(3),
+                  paddingLeft: pt(5),
+                  paddingRight: pt(4),
+                  fontFamily: 'Helvetica, Arial, sans-serif',
                 }}
               >
-                <div className="text-[#c5a572] font-bold" style={{ fontSize: '0.55rem' }}>ASSINADO DIGITALMENTE</div>
-                <div className="text-black font-bold leading-tight" style={{ fontSize: '0.7rem' }}>{carregarAssinante().name}</div>
-                <div className="text-black leading-tight" style={{ fontSize: '0.55rem' }}>CNPJ/CPF: {carregarAssinante().document}</div>
+                {linhasDoSelo(carregarAssinante(), dataDoSelo(new Date()), '····-····-····').map(l => (
+                  <div
+                    key={l.texto}
+                    className="whitespace-nowrap text-ellipsis"
+                    // Corta só dos lados (nome comprido vira "…"); em cima e embaixo
+                    // a letra aparece inteira, mesmo com a linha justa como no PDF.
+                    style={{ overflowX: 'clip', overflowY: 'visible', fontSize: pt(l.tamanho), lineHeight: pt(l.altura), fontWeight: l.negrito ? 700 : 400, color: CORES_SELO[l.cor] }}
+                  >
+                    {l.texto}
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -1104,39 +1120,6 @@ export default function OrdemServicoPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!resultadoEnvio} onOpenChange={o => { if (!o) fecharResultado(); }}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2"><BadgeCheck className="text-emerald-600" size={20} /> Pedido assinado</DialogTitle>
-            <DialogDescription>
-              O PDF com a assinatura eletrônica da empresa foi baixado e ficou salvo junto com o pedido.
-              Código de verificação: <strong className="font-mono text-foreground">{resultadoEnvio?.codigo}</strong>
-            </DialogDescription>
-          </DialogHeader>
-          {resultadoEnvio && (() => {
-            const msg = mensagemPedidoAssinado({ cliente: resultadoEnvio.cliente, numero: resultadoEnvio.numero, link: resultadoEnvio.link, codigo: resultadoEnvio.codigo });
-            const numero = whatsappDoCliente(resultadoEnvio.telefone);
-            const wa = `https://wa.me/${numero}?text=${encodeURIComponent(msg)}`;
-            return (
-              <>
-                <pre className="whitespace-pre-wrap break-all rounded-lg bg-muted/50 p-3 text-xs text-foreground max-h-48 overflow-auto">{msg}</pre>
-                {!numero && <p className="text-xs text-amber-700">O pedido está sem telefone do cliente: copie a mensagem e envie pelo WhatsApp.</p>}
-                <p className="text-xs text-muted-foreground">O link do PDF vale por 30 dias. Depois disso, o pedido assinado continua no histórico.</p>
-                <DialogFooter className="gap-2 sm:gap-2">
-                  <Button variant="outline" size="sm" className="gap-1" onClick={async () => { await navigator.clipboard.writeText(msg); toast.success('Mensagem copiada'); }}>
-                    <Copy size={14} /> Copiar mensagem
-                  </Button>
-                  {numero && (
-                    <Button asChild size="sm" className="gap-1 bg-[#25D366] hover:bg-[#1ebe57] text-white">
-                      <a href={wa} target="_blank" rel="noopener noreferrer"><MessageCircle size={14} /> Enviar no WhatsApp</a>
-                    </Button>
-                  )}
-                </DialogFooter>
-              </>
-            );
-          })()}
-        </DialogContent>
-      </Dialog>
     </>
   );
 }
