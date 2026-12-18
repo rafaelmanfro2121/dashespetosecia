@@ -7,7 +7,7 @@
  * PDF original. O PDF assinado fica no mesmo lugar (bucket signed-documents e
  * tabela signed_documents), então aparece também no histórico do admin.
  */
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 
 export type Assinante = { name: string; document: string; company: string };
 
@@ -51,6 +51,59 @@ export type Posicao = { xRatio: number; yRatio: number; widthRatio: number };
 /** Altura do selo em relação à largura (a mesma do admin). */
 export const PROPORCAO_SELO = 0.32;
 
+/**
+ * Cabe na largura do selo: diminui a letra até `minimo` e, se ainda não couber,
+ * corta com reticências. Antes o endereço era cortado em 42 letras e saía
+ * "…Caxias do Sul/" sem o "RS".
+ */
+/** Cores do selo: no PDF (pdf-lib) e na prévia da tela (CSS). */
+export const CORES_SELO = { ouro: '#c5a572', escuro: '#0f0f0f', cinza: '#595959' } as const;
+type CorDoSelo = keyof typeof CORES_SELO;
+const CORES_PDF: Record<CorDoSelo, ReturnType<typeof rgb>> = {
+  ouro: rgb(0.773, 0.647, 0.447),
+  escuro: rgb(0.06, 0.06, 0.06),
+  cinza: rgb(0.35, 0.35, 0.35),
+};
+
+export interface LinhaDoSelo {
+  texto: string;
+  /** Tamanho da letra, em pontos do PDF. */
+  tamanho: number;
+  /** Distância até a próxima linha, em pontos do PDF. */
+  altura: number;
+  negrito: boolean;
+  cor: CorDoSelo;
+}
+
+/**
+ * As linhas do selo, de cima para baixo. A mesma lista desenha o selo no PDF e
+ * a prévia na tela, para a prévia mostrar exatamente o que vai sair.
+ */
+export function linhasDoSelo(assinante: Assinante, data: string, codigo: string): LinhaDoSelo[] {
+  return [
+    { texto: 'ASSINADO DIGITALMENTE', tamanho: 6.5, altura: 10, negrito: true, cor: 'ouro' },
+    { texto: assinante.name, tamanho: 9, altura: 9, negrito: true, cor: 'escuro' },
+    { texto: `CNPJ/CPF: ${assinante.document}`, tamanho: 7, altura: 8, negrito: false, cor: 'escuro' },
+    ...(assinante.company ? [{ texto: assinante.company, tamanho: 6.5, altura: 7.5, negrito: false, cor: 'cinza' } as LinhaDoSelo] : []),
+    { texto: `Data: ${data}`, tamanho: 6.5, altura: 7.5, negrito: false, cor: 'cinza' },
+    { texto: `Verificação: ${codigo}`, tamanho: 6.5, altura: 7.5, negrito: true, cor: 'ouro' },
+  ];
+}
+
+/** Data e hora do selo, no horário de Brasília. */
+export function dataDoSelo(quando: Date): string {
+  return quando.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' });
+}
+
+export function caberNaLargura(texto: string, font: PDFFont, tamanho: number, largura: number, minimo = 5): { texto: string; tamanho: number } {
+  let t = tamanho;
+  while (t > minimo && font.widthOfTextAtSize(texto, t) > largura) t -= 0.25;
+  if (font.widthOfTextAtSize(texto, t) <= largura) return { texto, tamanho: t };
+  let cortado = texto;
+  while (cortado.length > 1 && font.widthOfTextAtSize(cortado + '…', t) > largura) cortado = cortado.slice(0, -1);
+  return { texto: cortado.trimEnd() + '…', tamanho: t };
+}
+
 export type ResultadoAssinatura = {
   bytes: Uint8Array;
   verificationCode: string;
@@ -81,49 +134,28 @@ export async function assinarPdf(
   // pdf-lib conta a altura de baixo para cima; a posição vem de cima para baixo.
   const y = Math.min(Math.max(ph - ph * posicao.yRatio - h, 0), ph - h);
 
-  const gold = rgb(0.773, 0.647, 0.447);
-  const dark = rgb(0.06, 0.06, 0.06);
+  const gold = CORES_PDF.ouro;
   const bg = rgb(0.98, 0.98, 0.96);
-  const muted = rgb(0.35, 0.35, 0.35);
-  const data = quando.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'America/Sao_Paulo' });
+  const data = dataDoSelo(quando);
 
   page.drawRectangle({ x, y, width: w, height: h, color: bg, borderColor: gold, borderWidth: 0.8 });
   page.drawRectangle({ x, y, width: 3, height: h, color: gold });
 
   const innerX = x + 8;
-  let cy = y + h - 12;
-  page.drawText('ASSINADO DIGITALMENTE', { x: innerX, y: cy, size: 6.5, font: fontBold, color: gold });
-  cy -= 10;
-  page.drawText(assinante.name, { x: innerX, y: cy, size: 9, font: fontBold, color: dark });
-  cy -= 9;
-  page.drawText(`CNPJ/CPF: ${assinante.document}`, { x: innerX, y: cy, size: 7, font, color: dark });
-  cy -= 8;
-  if (assinante.company) {
-    page.drawText(assinante.company.slice(0, 42), { x: innerX, y: cy, size: 6.5, font, color: muted });
-    cy -= 7.5;
+  const largura = w - 12;
+  const linhas = linhasDoSelo(assinante, data, verificationCode);
+  // O bloco de texto fica no meio da altura do selo (mesma folga em cima e embaixo).
+  const topoDasLetras = linhas[0].tamanho * 0.72;
+  const fundoDasLetras = linhas[linhas.length - 1].tamanho * 0.21;
+  const alturaDoTexto = topoDasLetras + linhas.slice(0, -1).reduce((t, l) => t + l.altura, 0) + fundoDasLetras;
+  let cy = y + h - (h - alturaDoTexto) / 2 - topoDasLetras;
+  for (const l of linhas) {
+    const fonte = l.negrito ? fontBold : font;
+    const f = caberNaLargura(l.texto, fonte, l.tamanho, largura);
+    page.drawText(f.texto, { x: innerX, y: cy, size: f.tamanho, font: fonte, color: CORES_PDF[l.cor] });
+    cy -= l.altura;
   }
-  page.drawText(`Data: ${data}`, { x: innerX, y: cy, size: 6.5, font, color: muted });
-  cy -= 7.5;
-  page.drawText(`Verificação: ${verificationCode}`, { x: innerX, y: cy, size: 6.5, font: fontBold, color: gold });
 
   const bytes = await pdf.save();
   return { bytes, verificationCode, originalHash, signedHash: await sha256Hex(bytes), pageCount: pages.length };
-}
-
-/** Só dígitos, com o 55 do Brasil quando faltar. Vazio se não der para usar. */
-export function whatsappDoCliente(telefone: string): string {
-  const d = (telefone || '').replace(/\D/g, '');
-  if (d.length < 10) return '';
-  return d.startsWith('55') && d.length >= 12 ? d : `55${d}`;
-}
-
-export function mensagemPedidoAssinado(args: { cliente: string; numero: string; link: string; codigo: string }): string {
-  const primeiroNome = (args.cliente || '').trim().split(/\s+/)[0] || '';
-  return [
-    `Olá${primeiroNome ? `, ${primeiroNome}` : ''}! Aqui é da Espetos e Cia.`,
-    `Segue o seu pedido${args.numero ? ` nº ${args.numero}` : ''}, assinado eletronicamente pela empresa:`,
-    args.link,
-    `Código de verificação: ${args.codigo}`,
-    'Qualquer dúvida, é só responder por aqui.',
-  ].join('\n');
 }
