@@ -117,6 +117,8 @@ export async function assinarPdf(
   assinante: Assinante,
   posicao: Posicao,
   quando: Date = new Date(),
+  /** Nome do documento: aparece no visualizador e é o nome sugerido ao salvar. */
+  titulo?: string,
 ): Promise<ResultadoAssinatura> {
   const originalHash = await sha256Hex(original);
   const verificationCode = codigoVerificacao(originalHash);
@@ -124,6 +126,7 @@ export async function assinarPdf(
   const pdf = await PDFDocument.load(original.slice(0));
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  if (titulo) pdf.setTitle(titulo, { showInWindowTitleBar: true });
   const pages = pdf.getPages();
   const page = pages[pages.length - 1];
   const { width: pw, height: ph } = page.getSize();
