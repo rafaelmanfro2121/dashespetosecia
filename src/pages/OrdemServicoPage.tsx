@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Plus, Trash2, Printer, Save, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil, PenLine, BadgeCheck } from 'lucide-react';
+import { Plus, Trash2, Printer, FileDown, History, ArrowLeft, Lock, Unlock, Search, Pencil, PenLine, BadgeCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -74,10 +74,18 @@ function textoDoCampo(el: HTMLInputElement): string {
 }
 
 /** Letra e linha dos campos no PDF (as mesmas em todos os campos). */
-const FONTE_PDF = 12;
-const LINHA_PDF = 16;
+const FONTE_PDF = 13.5;
+const LINHA_PDF = 18;
 /** Até onde a letra pode diminuir para caber; mais que isso, quebra a linha. */
-const FONTE_MIN_PDF = 10.5;
+const FONTE_MIN_PDF = 12;
+/**
+ * Na foto do PDF a letra fica um pouco maior que na tela (13,5 px em vez de
+ * 12), sem mudar o tamanho das caixas. Vale só durante a foto (data-foto).
+ */
+const CSS_LETRA_DA_FOTO = `
+#os-print[data-foto] .text-xs { font-size: 13.5px !important; line-height: 18px !important; }
+#os-print[data-foto] .text-sm { font-size: 15px !important; line-height: 20px !important; }
+`;
 /**
  * O html2canvas mede onde fica a linha de base das letras com uma imagem 1x1
  * dele, na própria página. O Tailwind põe toda imagem em `display: block`, e
@@ -336,9 +344,16 @@ export default function OrdemServicoPage() {
     setEmpresa(loadEmpresaFromStorage());
   }, [savedOrders]);
 
-  const saveOS = async () => {
-    if (!user) { toast.error('Faça login primeiro'); return; }
-    if (!cliente.nome) { toast.error('Preencha o nome do cliente'); return; }
+  /**
+   * Salva o pedido no sistema (o que o antigo botão Salvar fazia): grava ou
+   * atualiza o pedido, acerta o valor no financeiro e cadastra produtos novos.
+   * Devolve o id do pedido e a lista atualizada, ou null se não salvou.
+   * `limpar`: já abre um pedido novo em branco. `avisar`: mostra o aviso de salvo.
+   */
+  const salvarPedido = async ({ limpar = true, avisar = true } = {}): Promise<{ id: string; pedidos?: SavedOS[] } | null> => {
+    if (!user) { toast.error('Faça login primeiro'); return null; }
+    if (!cliente.nome) { toast.error('Preencha o nome do cliente'); return null; }
+    let idPedido = currentOsId;
 
     const payload = {
       os_number: osNumber,
@@ -352,8 +367,8 @@ export default function OrdemServicoPage() {
 
     if (currentOsId) {
       const { error } = await supabase.from('service_orders').update(payload).eq('id', currentOsId);
-      if (error) { toast.error('Erro ao atualizar'); return; }
-      toast.success('OS atualizada');
+      if (error) { toast.error('Erro ao atualizar o pedido'); return null; }
+      if (avisar) toast.success('Pedido atualizado');
 
       // Sync transaction amount if one exists for this OS
       try {
@@ -383,9 +398,10 @@ export default function OrdemServicoPage() {
         console.error('[OS] Erro ao sincronizar transação:', err);
       }
     } else {
-      const { error } = await supabase.from('service_orders').insert(payload);
-      if (error) { toast.error('Erro ao salvar'); return; }
-      toast.success('OS salva com sucesso!');
+      const { data: novo, error } = await supabase.from('service_orders').insert(payload).select('id').single();
+      if (error || !novo) { toast.error('Erro ao salvar o pedido'); return null; }
+      idPedido = novo.id;
+      if (avisar) toast.success('Pedido salvo');
     }
 
     // Auto-register new products from OS items
@@ -429,7 +445,8 @@ export default function OrdemServicoPage() {
 
     const { data: freshOrders } = await supabase.from('service_orders').select('id, os_number, cliente_nome, total, created_at').order('created_at', { ascending: false });
     if (freshOrders) setSavedOrders(freshOrders as SavedOS[]);
-    clearForm(freshOrders as SavedOS[] | undefined);
+    if (limpar) clearForm(freshOrders as SavedOS[] | undefined);
+    return idPedido ? { id: idPedido, pedidos: (freshOrders as SavedOS[] | null) ?? undefined } : null;
   };
 
   const loadOS = async (id: string) => {
@@ -498,6 +515,10 @@ export default function OrdemServicoPage() {
     const maximaAntes = root.style.maxWidth;
     root.style.width = `${LARGURA_FOTO_PX}px`;
     root.style.maxWidth = 'none';
+    const letra = document.createElement('style');
+    letra.textContent = CSS_LETRA_DA_FOTO;
+    document.head.appendChild(letra);
+    root.dataset.foto = '1';
     expandTextareas();
     // Botões e o que não vai no papel
     const noPrintEls = root.querySelectorAll('.no-print');
@@ -551,6 +572,8 @@ export default function OrdemServicoPage() {
       if (assinaturas) assinaturas.style.marginTop = '';
       root.style.width = larguraAntes;
       root.style.maxWidth = maximaAntes;
+      delete root.dataset.foto;
+      letra.remove();
       expandTextareas();
     }
   };
@@ -659,9 +682,16 @@ export default function OrdemServicoPage() {
     if (!escolha || !user) return;
     setAssinando(true);
     try {
+      // Assinar também salva o pedido no sistema (era o botão Salvar).
+      const salvo = await salvarPedido({ limpar: false, avisar: false });
+      if (!salvo) { setAssinando(false); return; }
+      // Se a assinatura falhar daqui para frente, tentar de novo atualiza este
+      // mesmo pedido em vez de criar outro.
+      setCurrentOsId(salvo.id);
+      const titulo = nomeArquivo('Pedido_assinado').replace(/\.pdf$/, '');
       const { original, posicao } = escolha;
       const assinante = carregarAssinante();
-      const assinado = await assinarPdf(original, assinante, posicao, new Date(), nomeArquivo('Pedido_assinado').replace(/\.pdf$/, ''));
+      const assinado = await assinarPdf(original, assinante, posicao, new Date(), titulo);
 
       const id = crypto.randomUUID();
       const path = `${id}.pdf`;
@@ -682,21 +712,22 @@ export default function OrdemServicoPage() {
         page_count: assinado.pageCount,
         file_size: assinado.bytes.byteLength,
         created_by: user.id,
-        service_order_id: currentOsId,
+        service_order_id: salvo.id,
       });
       if (insErr) throw insErr;
 
       setEscolha(null);
       fetchAssinados();
-      toast.success('Pedido assinado e salvo');
+      toast.success('Pedido salvo e assinado');
       // Abre a janela de imprimir com o pedido já assinado: dali dá para
       // imprimir ou "Salvar como PDF" escolhendo a pasta (igual ao Imprimir).
-      const titulo = nomeArquivo('Pedido_assinado').replace(/\.pdf$/, '');
       imprimirPdf(assinado.bytes, titulo).catch(e => {
         // Sem a janela de imprimir: abre o PDF assinado numa aba, que tem salvar e imprimir.
         console.error('[OS] Erro ao abrir a impressão:', e);
         if (!window.open(URL.createObjectURL(blob), '_blank')) toast.error('Libere as janelas (pop-ups) deste site para ver o pedido assinado');
       });
+      // Como o Salvar fazia: já deixa um pedido novo em branco, com o próximo número.
+      clearForm(salvo.pedidos);
     } catch (e) {
       console.error('[OS] Erro ao assinar pedido:', e);
       toast.error('Erro ao assinar o pedido');
@@ -824,20 +855,22 @@ export default function OrdemServicoPage() {
           <div className="flex gap-2">
             <Button variant="outline" size="sm" onClick={() => setView('history')} className="gap-1"><History size={14} /> Histórico</Button>
             <Button variant="outline" size="sm" onClick={() => clearForm()} className="gap-1"><Plus size={14} /> Nova</Button>
-            <Button variant="outline" size="sm" onClick={saveOS} className="gap-1"><Save size={14} /> Salvar</Button>
+            <Button size="sm" onClick={abrirAssinatura} disabled={assinando} className="gap-1">
+              <PenLine size={14} /> {assinando ? 'Preparando...' : 'Assinar'}
+            </Button>
             <Button variant="outline" size="sm" onClick={generatePDF} disabled={loadingPdf} className="gap-1">
               <FileDown size={14} /> {loadingPdf ? 'Gerando...' : 'PDF'}
             </Button>
-            <Button size="sm" onClick={handlePrint} className="gap-1"><Printer size={14} /> Imprimir</Button>
+            <Button variant="outline" size="sm" onClick={handlePrint} className="gap-1"><Printer size={14} /> Imprimir</Button>
           </div>
         </div>
 
         <div id="os-print" ref={printRef} className="max-w-4xl mx-auto p-8 bg-white text-black">
           {/* OS Number */}
           <div className="text-center mb-3">
-            <div className="inline-flex items-center gap-2 text-base font-bold">
+            <div className="inline-flex items-center gap-2 text-xl font-bold">
               Pedido nº
-              <Input value={osNumber} onChange={e => setOsNumber(e.target.value)} className="w-28 text-center font-bold border-b-2 border-t-0 border-x-0 rounded-none bg-transparent h-7 text-sm text-black" placeholder="00001" />
+              <Input value={osNumber} onChange={e => setOsNumber(e.target.value)} className="w-32 text-center font-bold border-b-2 border-t-0 border-x-0 rounded-none bg-transparent h-9 text-xl md:text-xl text-black" placeholder="00001" />
             </div>
           </div>
 
@@ -1100,11 +1133,6 @@ export default function OrdemServicoPage() {
           <div className="grid grid-cols-2 gap-12 mt-16 mb-2 print-signatures">
             <div className="text-center"><div data-assinatura-empresa className="border-t border-black pt-2 mx-4"><span className="text-xs font-medium">Responsável pelo atendimento</span></div></div>
             <div className="text-center"><div className="border-t border-black pt-2 mx-4"><span className="text-xs font-medium">Cliente</span></div></div>
-          </div>
-          <div className="no-print flex justify-center mt-6">
-            <Button onClick={abrirAssinatura} disabled={assinando} className="gap-2">
-              <PenLine size={16} /> {assinando ? 'Preparando...' : 'Assinar'}
-            </Button>
           </div>
         </div>
       </div>
