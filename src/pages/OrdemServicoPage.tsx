@@ -153,6 +153,21 @@ function caixaDoCampo(doc: Document, o: HTMLInputElement): HTMLElement | null {
   return caixa;
 }
 
+/** Largura da foto do pedido, em px: a largura normal da página (max-w-4xl). */
+const LARGURA_FOTO_PX = 896;
+
+/**
+ * Onde a foto do pedido entra na folha A4 (em mm). Ocupa a largura toda; se o
+ * pedido for mais alto que a folha (muitos itens, observação longa), diminui
+ * até caber inteiro numa folha só, centralizado, em vez de cortar o fim.
+ */
+function areaNaFolha(canvas: HTMLCanvasElement, folhaW: number, folhaH: number) {
+  const alturaNaLargura = (canvas.height * folhaW) / canvas.width;
+  const escala = Math.min(1, folhaH / alturaNaLargura);
+  const w = folhaW * escala;
+  return { x: (folhaW - w) / 2, y: 0, w, h: alturaNaLargura * escala };
+}
+
 const EMPRESA_STORAGE_KEY = 'os_empresa_data';
 
 function loadEmpresaFromStorage() {
@@ -475,13 +490,30 @@ export default function OrdemServicoPage() {
    */
   const capturarPedido = async (espacoAssinatura = false) => {
     const root = printRef.current!;
+    // A foto sai sempre na mesma largura (a largura normal do pedido), seja qual
+    // for a tela: numa tela menor tudo quebrava em mais linhas e o pedido
+    // passava do tamanho da folha.
+    const larguraAntes = root.style.width;
+    const maximaAntes = root.style.maxWidth;
+    root.style.width = `${LARGURA_FOTO_PX}px`;
+    root.style.maxWidth = 'none';
     expandTextareas();
     // Botões e o que não vai no papel
     const noPrintEls = root.querySelectorAll('.no-print');
     noPrintEls.forEach(el => (el as HTMLElement).style.display = 'none');
 
     const assinaturas = root.querySelector('.print-signatures') as HTMLElement | null;
-    if (espacoAssinatura && assinaturas) assinaturas.style.marginTop = '130px';
+    if (espacoAssinatura && assinaturas) {
+      // Espaço para o selo acima da linha. Se o pedido for mais alto que a folha,
+      // ele vai diminuir para caber, e o espaço diminui junto: então já abre
+      // mais espaço, na mesma proporção, para o selo não cobrir o "Autorizo".
+      assinaturas.style.marginTop = '0px';
+      const folhaPx = (LARGURA_FOTO_PX * 297) / 210;
+      const precisa = alturaSeloNaPagina() * folhaPx + 14;
+      const altura = root.offsetHeight;
+      const espaco = altura + 130 <= folhaPx ? 130 : Math.ceil((precisa * altura) / (folhaPx - precisa));
+      assinaturas.style.marginTop = `${Math.max(130, espaco)}px`;
+    }
 
     let linha: { x: number; y: number; w: number } | null = null;
     const linhaEl = root.querySelector('[data-assinatura-empresa]') as HTMLElement | null;
@@ -516,6 +548,9 @@ export default function OrdemServicoPage() {
       medida.remove();
       noPrintEls.forEach(el => (el as HTMLElement).style.display = '');
       if (assinaturas) assinaturas.style.marginTop = '';
+      root.style.width = larguraAntes;
+      root.style.maxWidth = maximaAntes;
+      expandTextareas();
     }
   };
 
@@ -526,11 +561,9 @@ export default function OrdemServicoPage() {
   const montarPdf = (canvas: HTMLCanvasElement, leve = false) => {
     const imgData = leve ? canvas.toDataURL('image/jpeg', 0.85) : canvas.toDataURL('image/png');
     const pdf = new jsPDF('p', 'mm', 'a4');
-    const pdfWidth = pdf.internal.pageSize.getWidth();
-    const pageHeight = pdf.internal.pageSize.getHeight();
-    const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-    pdf.addImage(imgData, leve ? 'JPEG' : 'PNG', 0, 0, pdfWidth, pdfHeight);
-    return { pdf, pdfHeight, pageHeight };
+    const area = areaNaFolha(canvas, pdf.internal.pageSize.getWidth(), pdf.internal.pageSize.getHeight());
+    pdf.addImage(imgData, leve ? 'JPEG' : 'PNG', area.x, area.y, area.w, area.h);
+    return { pdf, area };
   };
 
   const nomeArquivo = (prefixo = 'Pedido') => `${prefixo}_${osNumber || 'sem-numero'}_${cliente.nome || 'cliente'}.pdf`;
@@ -563,25 +596,31 @@ export default function OrdemServicoPage() {
     setAssinando(true);
     try {
       const { canvas, linha } = await capturarPedido(true);
-      const { pdf, pdfHeight, pageHeight } = montarPdf(canvas, true);
+      const { pdf, area } = montarPdf(canvas, true);
       const original = new Uint8Array(pdf.output('arraybuffer'));
+      const folhaW = pdf.internal.pageSize.getWidth();
+      const folhaH = pdf.internal.pageSize.getHeight();
 
-      // Imagem só da área que cabe na folha A4 (o que vai no PDF).
-      const alturaPaginaPx = Math.min(canvas.height, Math.round((canvas.width * pageHeight) / pdf.internal.pageSize.getWidth()));
+      // Imagem da folha inteira, como ela sai no PDF.
       const pagina = document.createElement('canvas');
-      pagina.width = canvas.width; pagina.height = alturaPaginaPx;
+      pagina.width = Math.round(canvas.width * (folhaW / area.w));
+      pagina.height = Math.round((pagina.width * folhaH) / folhaW);
       const g = pagina.getContext('2d')!;
       g.fillStyle = '#ffffff'; g.fillRect(0, 0, pagina.width, pagina.height);
-      g.drawImage(canvas, 0, 0);
+      const k = pagina.width / folhaW;
+      g.drawImage(canvas, area.x * k, area.y * k, area.w * k, area.h * k);
 
+      // Onde a linha "Responsável pelo atendimento" ficou na folha.
       const alturaSelo = alturaSeloNaPagina();
-      const linhaNaPagina = linha ? (linha.y * pdfHeight) / pageHeight : 0.85;
+      const linhaX = linha ? (area.x + linha.x * area.w) / folhaW : 0.08;
+      const linhaW = linha ? (linha.w * area.w) / folhaW : LARGURA_SELO;
+      const linhaY = linha ? (area.y + linha.y * area.h) / folhaH : 0.85;
       setEscolha({
         original,
         imagem: pagina.toDataURL('image/jpeg', 0.8),
         posicao: {
-          xRatio: linha ? linha.x + Math.max(0, (linha.w - LARGURA_SELO) / 2) : 0.08,
-          yRatio: Math.max(0, linhaNaPagina - alturaSelo - 0.006),
+          xRatio: linhaX + Math.max(0, (linhaW - LARGURA_SELO) / 2),
+          yRatio: Math.max(0, linhaY - alturaSelo - 0.006),
           widthRatio: LARGURA_SELO,
         },
       });
