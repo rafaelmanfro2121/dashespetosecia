@@ -13,6 +13,7 @@ import logoBlack from '@/assets/logo-black.png';
 import html2canvas from 'html2canvas';
 import jsPDF from 'jspdf';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { imprimirPdf } from '@/lib/imprimirPdf';
 import { assinarPdf, carregarAssinante, CORES_SELO, dataDoSelo, linhasDoSelo, PROPORCAO_SELO, type Posicao } from '@/lib/assinaturaPedido';
 
 /** Medida do PDF (pontos) na prévia da folha: a folha A4 tem 595,28 pt de largura. */
@@ -652,7 +653,7 @@ export default function OrdemServicoPage() {
 
   /**
    * Aplica a assinatura padrão do admin onde foi escolhido, guarda no banco junto
-   * com o pedido (o mesmo lugar do admin), baixa o PDF e deixa pronto para o WhatsApp.
+   * com o pedido (o mesmo lugar do admin) e abre a janela de imprimir/salvar.
    */
   const confirmarAssinatura = async () => {
     if (!escolha || !user) return;
@@ -660,7 +661,7 @@ export default function OrdemServicoPage() {
     try {
       const { original, posicao } = escolha;
       const assinante = carregarAssinante();
-      const assinado = await assinarPdf(original, assinante, posicao);
+      const assinado = await assinarPdf(original, assinante, posicao, new Date(), nomeArquivo('Pedido_assinado').replace(/\.pdf$/, ''));
 
       const id = crypto.randomUUID();
       const path = `${id}.pdf`;
@@ -685,14 +686,17 @@ export default function OrdemServicoPage() {
       });
       if (insErr) throw insErr;
 
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = blobUrl; a.download = nomeArquivo('Pedido_assinado'); a.click();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-
       setEscolha(null);
       fetchAssinados();
       toast.success('Pedido assinado e salvo');
+      // Abre a janela de imprimir com o pedido já assinado: dali dá para
+      // imprimir ou "Salvar como PDF" escolhendo a pasta (igual ao Imprimir).
+      const titulo = nomeArquivo('Pedido_assinado').replace(/\.pdf$/, '');
+      imprimirPdf(assinado.bytes, titulo).catch(e => {
+        // Sem a janela de imprimir: abre o PDF assinado numa aba, que tem salvar e imprimir.
+        console.error('[OS] Erro ao abrir a impressão:', e);
+        if (!window.open(URL.createObjectURL(blob), '_blank')) toast.error('Libere as janelas (pop-ups) deste site para ver o pedido assinado');
+      });
     } catch (e) {
       console.error('[OS] Erro ao assinar pedido:', e);
       toast.error('Erro ao assinar o pedido');
