@@ -1062,7 +1062,7 @@ export default function OrdemServicoPage() {
       </div>
 
       <Dialog open={!!escolha} onOpenChange={o => { if (!o && !assinando) setEscolha(null); }}>
-        <DialogContent className="max-w-3xl max-h-[95vh] overflow-y-auto">
+        <DialogContent className="max-w-3xl max-h-[96vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Onde vai a assinatura?</DialogTitle>
             <DialogDescription>
@@ -1073,8 +1073,9 @@ export default function OrdemServicoPage() {
             <div
               data-pagina-assinatura
               onClick={posicionarSelo}
-              className="relative w-full border border-gray-300 shadow-sm cursor-crosshair select-none bg-white"
-              style={{ aspectRatio: '210 / 297' }}
+              className="relative mx-auto border border-gray-300 shadow-sm cursor-crosshair select-none bg-white"
+              // A folha inteira cabe na tela, com os botões à vista, sem rolar.
+              style={{ aspectRatio: '210 / 297', width: 'min(100%, calc((92vh - 190px) * 210 / 297))' }}
             >
               <img src={escolha.imagem} alt="Pedido" className="absolute inset-0 w-full h-auto pointer-events-none" draggable={false} />
               <div
